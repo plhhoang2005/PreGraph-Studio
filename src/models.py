@@ -1,4 +1,4 @@
-"""Four directed GNN encoders with Skip Connection and Asymmetric Edge Decoder."""
+"""Four directed GNN encoders + MLP ablation baseline with Asymmetric Edge Decoder."""
 
 import torch
 import torch.nn as nn
@@ -6,8 +6,27 @@ import torch.nn.functional as F
 from torch_geometric.nn import GATConv, GATv2Conv, GCNConv, SAGEConv
 
 
+class DirectedEdgeDecoder(nn.Module):
+    """Asymmetric edge classifier over [z_A, z_B, z_A - z_B, z_A * z_B]."""
+
+    def __init__(self, out_dim: int = 64, dropout: float = 0.3) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(4 * out_dim, 64),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(64, 1),
+        )
+
+    def forward(self, z: torch.Tensor, edge_pairs: torch.Tensor) -> torch.Tensor:
+        z_src = z[edge_pairs[0]]
+        z_dst = z[edge_pairs[1]]
+        edge_feat = torch.cat([z_src, z_dst, z_src - z_dst, z_src * z_dst], dim=-1)
+        return self.net(edge_feat).squeeze(-1)
+
+
 class PrerequisiteGNN(nn.Module):
-    """Unified GNN encoder + asymmetric directed edge decoder for prerequisite prediction."""
+    """Unified GNN encoder + Skip Connection + asymmetric directed edge decoder."""
 
     def __init__(
         self,
@@ -47,16 +66,9 @@ class PrerequisiteGNN(nn.Module):
 
         self.norm1 = nn.LayerNorm(hidden_dim)
         self.norm2 = nn.LayerNorm(out_dim)
-        # Skip projection preserves raw LLM semantics for isolated / cold-start nodes.
+        # Skip projection preserves raw text semantics for isolated / cold-start nodes.
         self.skip_proj = nn.Linear(in_dim, out_dim)
-
-        # Asymmetric directed edge decoder: [z_A, z_B, z_A - z_B, z_A * z_B]
-        self.decoder = nn.Sequential(
-            nn.Linear(4 * out_dim, 64),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(64, 1),
-        )
+        self.decoder = DirectedEdgeDecoder(out_dim=out_dim, dropout=dropout)
 
     def encode(self, x: torch.Tensor, edge_index: torch.Tensor) -> torch.Tensor:
         """Compute node representations z via 2-layer GNN + Skip Connection."""
@@ -70,11 +82,44 @@ class PrerequisiteGNN(nn.Module):
 
     def decode(self, z: torch.Tensor, edge_pairs: torch.Tensor) -> torch.Tensor:
         """Compute directed edge logits for pairs of shape [2, E]."""
-        z_src = z[edge_pairs[0]]
-        z_dst = z[edge_pairs[1]]
-        edge_feat = torch.cat([z_src, z_dst, z_src - z_dst, z_src * z_dst], dim=-1)
-        return self.decoder(edge_feat).squeeze(-1)
+        return self.decoder(z, edge_pairs)
 
     def predict_proba(self, z: torch.Tensor, edge_pairs: torch.Tensor) -> torch.Tensor:
         """Compute directed edge probabilities P(src -> dst) in [0, 1]."""
+        return torch.sigmoid(self.decode(z, edge_pairs))
+
+
+class MLPBaseline(nn.Module):
+    """Non-graph MLP encoder ablation baseline sharing the exact DirectedEdgeDecoder."""
+
+    def __init__(
+        self,
+        in_dim: int,
+        hidden_dim: int = 128,
+        out_dim: int = 64,
+        dropout: float = 0.3,
+    ) -> None:
+        super().__init__()
+        self.in_dim = in_dim
+        self.hidden_dim = hidden_dim
+        self.out_dim = out_dim
+        self.dropout = dropout
+
+        self.fc1 = nn.Linear(in_dim, hidden_dim)
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.fc2 = nn.Linear(hidden_dim, out_dim)
+        self.norm2 = nn.LayerNorm(out_dim)
+        self.decoder = DirectedEdgeDecoder(out_dim=out_dim, dropout=dropout)
+
+    def encode(self, x: torch.Tensor, edge_index: torch.Tensor | None = None) -> torch.Tensor:
+        """Encode node features without graph message passing."""
+        _ = edge_index
+        h = F.relu(self.norm1(self.fc1(x)))
+        h = F.dropout(h, p=self.dropout, training=self.training)
+        return self.norm2(self.fc2(h))
+
+    def decode(self, z: torch.Tensor, edge_pairs: torch.Tensor) -> torch.Tensor:
+        return self.decoder(z, edge_pairs)
+
+    def predict_proba(self, z: torch.Tensor, edge_pairs: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(self.decode(z, edge_pairs))

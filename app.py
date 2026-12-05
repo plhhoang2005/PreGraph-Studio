@@ -1,6 +1,8 @@
 """PreGraph Studio — Hệ thống Dự đoán Quan hệ Tiên quyết và Bản đồ Khái niệm Bán tự động."""
 
 import csv
+import hashlib
+import html
 import io
 import json
 import sys
@@ -17,7 +19,7 @@ SRC_DIR = Path(__file__).resolve().parent / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from config import MODEL_NAMES, get_dataset_config, load_datasets_registry
+from config import MODEL_NAMES, load_datasets_registry
 from predictor import PrerequisitePredictor
 
 st.set_page_config(
@@ -27,9 +29,17 @@ st.set_page_config(
 )
 
 
-@st.cache_resource(show_spinner="Đang nạp mô hình GNN & LLM...")
+@st.cache_resource(show_spinner="Đang nạp mô hình GNN & Sentence-Embedding Transformer...")
 def load_preset_predictor(dataset_id: str, model_name: str) -> PrerequisitePredictor:
     return PrerequisitePredictor(dataset_id=dataset_id, model_name=model_name)
+
+
+def load_ablation_data(artifacts_dir: Path) -> dict[str, Any]:
+    """Load ablation study and inductive cold-start metrics if available."""
+    ab_path = artifacts_dir / "ablation.json"
+    if ab_path.exists():
+        return json.loads(ab_path.read_text(encoding="utf-8"))
+    return {}
 
 
 def render_pyvis_graph(
@@ -37,7 +47,7 @@ def render_pyvis_graph(
     edges: list[dict[str, Any]],
     cycle_nodes: list[str],
 ) -> str:
-    """Render an interactive directed concept map HTML string via PyVis."""
+    """Render an interactive directed concept map HTML string via PyVis with escaped tooltips."""
     net = Network(
         height="500px",
         width="100%",
@@ -66,19 +76,24 @@ def render_pyvis_graph(
 
     for node in nodes:
         nid = str(node["node_id"])
-        label = str(node["name"])
+        raw_name = str(node["name"])
+        esc_name = html.escape(raw_name)
+        esc_nid = html.escape(nid)
+        esc_desc = html.escape(str(node.get("description", "")))
+        esc_chap = html.escape(str(node.get("chapter_order", 1)))
+
         is_custom = bool(node.get("is_custom", False))
         in_cycle = nid in cycle_nodes
         color = "#fecaca" if in_cycle else ("#ddd6fe" if is_custom else "#dbeafe")
         border = "#dc2626" if in_cycle else ("#7c3aed" if is_custom else "#2563eb")
         title = (
-            f"<b>{label}</b> ({nid})<br>"
-            f"<i>Chương/Module:</i> {node.get('chapter_order', 1)}<br>"
-            f"{node.get('description', '')}"
+            f"<b>{esc_name}</b> ({esc_nid})<br>"
+            f"<i>Chương/Module:</i> {esc_chap}<br>"
+            f"{esc_desc}"
         )
         net.add_node(
             nid,
-            label=label,
+            label=raw_name,
             title=title,
             shape="box",
             color={"background": color, "border": border, "highlight": {"background": "#fef08a", "border": "#ca8a04"}},
@@ -90,7 +105,7 @@ def render_pyvis_graph(
         src = str(edge["source_id"])
         dst = str(edge["target_id"])
         status = edge.get("status", "suggested")
-        conf = edge.get("confidence", 1.0)
+        conf = float(edge.get("confidence", 1.0))
         is_cycle_edge = (src, dst) in cycle_pairs
 
         if is_cycle_edge:
@@ -109,6 +124,8 @@ def render_pyvis_graph(
             width = 2.0
             edge_label = f"{conf*100:.0f}%"
 
+        esc_src_name = html.escape(str(edge.get("source_name", src)))
+        esc_dst_name = html.escape(str(edge.get("target_name", dst)))
         net.add_edge(
             src,
             dst,
@@ -116,7 +133,7 @@ def render_pyvis_graph(
             color=color,
             dashes=dashes,
             width=width,
-            title=f"{edge.get('source_name', src)} → {edge.get('target_name', dst)} ({conf*100:.1f}%)",
+            title=f"{esc_src_name} → {esc_dst_name} ({conf*100:.1f}%)",
         )
 
     return net.generate_html()
@@ -127,7 +144,6 @@ def init_map_state(predictor: PrerequisitePredictor, context_key: str) -> None:
     if st.session_state.get("map_context_key") != context_key:
         st.session_state["map_context_key"] = context_key
         default_domains = sorted(predictor.nodes_df["domain"].astype(str).unique().tolist())
-        # Pre-select a clean ~12-node starter slice so the map is immediately vivid.
         if "programming" in default_domains:
             starter_df = predictor.nodes_df[predictor.nodes_df["domain"] == "programming"].head(12)
         else:
@@ -136,12 +152,22 @@ def init_map_state(predictor: PrerequisitePredictor, context_key: str) -> None:
             {**row.to_dict(), "is_custom": False} for _, row in starter_df.iterrows()
         ]
         st.session_state["map_edges"] = []
+        st.session_state.pop("dag_gate_msg", None)
+
+
+def check_approved_dag_candidate(
+    node_ids: list[str], candidate_edges: list[dict[str, Any]]
+) -> tuple[bool, list[str]]:
+    """Validate whether approved edges in candidate_edges form a strict DAG."""
+    approved_only = [e for e in candidate_edges if e.get("status") == "approved"]
+    res = PrerequisitePredictor.check_dag(node_ids, approved_only)
+    return bool(res["is_dag"]), list(res["cycle"])
 
 
 def main() -> None:
     st.title("🕸️ PreGraph Studio")
     st.caption(
-        "Hệ thống Dự đoán Quan hệ Tiên quyết Có hướng & Kiến tạo Bản đồ Khái niệm Bán tự động bằng GNN + LLM"
+        "Hệ thống Dự đoán Quan hệ Tiên quyết Có hướng & Kiến tạo Bản đồ Khái niệm Bán tự động bằng GNN + Sentence-Embedding Transformer"
     )
 
     registry = load_datasets_registry()
@@ -161,13 +187,18 @@ def main() -> None:
         custom_nodes_df: pd.DataFrame | None = None
         custom_edges_df: pd.DataFrame | None = None
         custom_org_name = "Tổ chức tùy chỉnh"
+        upload_hash = "none"
 
         if is_custom_org:
             custom_org_name = st.text_input("Tên trường / tổ chức", value="Khoa CNTT - Tổ chức mới")
             base_lang = st.radio(
                 "Ngôn ngữ chính của đề cương",
                 options=["vi", "en"],
-                format_func=lambda x: "Tiếng Việt (chuyển giao từ trọng số CNTT HUTECH)" if x == "vi" else "Tiếng Anh (chuyển giao từ trọng số LectureBank)",
+                format_func=lambda x: (
+                    "Tiếng Việt (transfer từ trọng số CNTT HUTECH)"
+                    if x == "vi"
+                    else "Tiếng Anh (transfer từ trọng số LectureBank)"
+                ),
             )
             dataset_id = "hutech_cntt" if base_lang == "vi" else "benchmark_en"
 
@@ -175,9 +206,14 @@ def main() -> None:
             up_edges = st.file_uploader("Tải lên edges.csv (tùy chọn)", type=["csv"])
 
             if up_nodes is not None:
-                custom_nodes_df = pd.read_csv(up_nodes, encoding="utf-8-sig")
+                nodes_bytes = up_nodes.getvalue()
+                hasher = hashlib.md5(nodes_bytes)
+                custom_nodes_df = pd.read_csv(io.BytesIO(nodes_bytes), encoding="utf-8-sig")
                 if up_edges is not None:
-                    custom_edges_df = pd.read_csv(up_edges, encoding="utf-8-sig")
+                    edges_bytes = up_edges.getvalue()
+                    hasher.update(edges_bytes)
+                    custom_edges_df = pd.read_csv(io.BytesIO(edges_bytes), encoding="utf-8-sig")
+                upload_hash = hasher.hexdigest()[:12]
                 errs = PrerequisitePredictor.validate_uploaded_tables(custom_nodes_df, custom_edges_df)
                 if errs:
                     for e in errs:
@@ -204,7 +240,7 @@ def main() -> None:
                 custom_edges_df=custom_edges_df,
                 custom_label=custom_org_name,
             )
-            context_key = f"custom::{custom_org_name}::{len(custom_nodes_df)}"
+            context_key = f"custom::{custom_org_name}::{upload_hash}"
         else:
             predictor = load_preset_predictor(dataset_id, model_name)
             context_key = f"preset::{dataset_id}"
@@ -221,29 +257,35 @@ def main() -> None:
         model_metrics = predictor.metrics_data.get("models", {}).get(model_name, {})
         if model_metrics:
             st.divider()
-            st.subheader(f"🧠 Hiệu năng {model_name} (Test)")
+            st.subheader(f"🧠 Hiệu năng {model_name} (5 seeds)")
             c1, c2 = st.columns(2)
             c1.metric("AUC", f"{model_metrics['auc']:.4f}")
             c2.metric("DirAcc", f"{model_metrics['direction_accuracy']*100:.1f}%")
 
     tab1, tab2, tab3 = st.tabs(
         [
-            "📊 Thực nghiệm 4 Mô hình × 4 Chỉ tiêu",
+            "📊 Thực nghiệm 5-Seed & Ablation Study",
             "🔍 PoC Dự đoán 2 Khái niệm",
             "🗺️ Bản đồ Khái niệm Bán tự động",
         ]
     )
 
     # =====================================================================
-    # TAB 1: 4 MODELS x 4 METRICS BENCHMARK
+    # TAB 1: 4 MODELS x 4 METRICS BENCHMARK + ABLATION + COLD-START
     # =====================================================================
     with tab1:
-        st.subheader(f"So sánh 4 Kiến trúc GNN kết hợp LLM trên bộ: {predictor.display_name}")
+        st.subheader(f"Thực nghiệm Chống rò rỉ (5 Seeds): {predictor.display_name}")
         if is_custom_org and custom_nodes_df is not None:
-            st.info(
-                "Bạn đang sử dụng bộ dữ liệu tải lên mới (chế độ suy luận chuyển giao trực tiếp). "
-                "Bảng bên dưới hiển thị kết quả đối chứng gốc của bộ trọng số nền."
+            st.warning(
+                "⚠️ **Lưu ý:** Dữ liệu bạn vừa tải lên đang chạy ở chế độ suy luận chuyển giao (*Transfer Inference*). "
+                "Các chỉ số bên dưới là kết quả đánh giá của **bộ trọng số pretrained nền**, không phải kết quả đo trên dữ liệu bạn vừa tải lên."
             )
+
+        st.caption(
+            "Bộ mã hóa văn bản cục bộ: Pretrained Multilingual Sentence-Embedding Transformer "
+            "(`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`, 384 chiều) • "
+            "Protocol: Không dùng nhãn Val/Test khi sinh mẫu âm Train."
+        )
 
         models_dict = predictor.metrics_data.get("models", {})
         if models_dict:
@@ -254,75 +296,125 @@ def main() -> None:
                     {
                         "Mô hình": m_name,
                         "AUC": entry.get("auc", 0.0),
+                        "AUC_std": entry.get("auc_std", 0.0),
                         "AP": entry.get("ap", 0.0),
-                        "F1-Score": entry.get("f1", 0.0),
-                        "Direction Accuracy": entry.get("direction_accuracy", 0.0),
-                        "Ngưỡng tối ưu (Val)": entry.get("best_threshold", 0.5),
+                        "AP_std": entry.get("ap_std", 0.0),
+                        "F1": entry.get("f1", 0.0),
+                        "F1_std": entry.get("f1_std", 0.0),
+                        "DirAcc": entry.get("direction_accuracy", 0.0),
+                        "DirAcc_std": entry.get("direction_accuracy_std", 0.0),
+                        "AUC (Đảo chiều)": entry.get("auc_reversed_only", 0.0),
+                        "AUC (Ngẫu nhiên)": entry.get("auc_random_only", 0.0),
                         "Bất đối xứng": "Đạt" if entry.get("asymmetry_verified") else "Chưa đạt",
                     }
                 )
             df_metrics = pd.DataFrame(rows)
 
             best_auc_row = df_metrics.loc[df_metrics["AUC"].idxmax()]
-            best_dir_row = df_metrics.loc[df_metrics["Direction Accuracy"].idxmax()]
-            best_f1_row = df_metrics.loc[df_metrics["F1-Score"].idxmax()]
+            best_dir_row = df_metrics.loc[df_metrics["DirAcc"].idxmax()]
+            best_f1_row = df_metrics.loc[df_metrics["F1"].idxmax()]
             split_info = predictor.metrics_data.get("split", {})
 
             k1, k2, k3, k4 = st.columns(4)
-            k1.metric("AUC cao nhất", f"{best_auc_row['AUC']:.4f}", str(best_auc_row["Mô hình"]))
-            k2.metric("Direction Accuracy cao nhất", f"{best_dir_row['Direction Accuracy']*100:.2f}%", str(best_dir_row["Mô hình"]))
-            k3.metric("F1-Score cao nhất", f"{best_f1_row['F1-Score']:.4f}", str(best_f1_row["Mô hình"]))
+            k1.metric(
+                "AUC cao nhất (Mean±Std)",
+                f"{best_auc_row['AUC']:.4f} ± {best_auc_row['AUC_std']:.3f}",
+                str(best_auc_row["Mô hình"]),
+            )
+            k2.metric(
+                "Direction Accuracy cao nhất",
+                f"{best_dir_row['DirAcc']*100:.2f}% ± {best_dir_row['DirAcc_std']*100:.1f}%",
+                str(best_dir_row["Mô hình"]),
+            )
+            k3.metric(
+                "F1-Score cao nhất",
+                f"{best_f1_row['F1']:.4f} ± {best_f1_row['F1_std']:.3f}",
+                str(best_f1_row["Mô hình"]),
+            )
             k4.metric(
-                "Tập Train / Val / Test",
+                "Chia tập Train / Val / Test",
                 f"{split_info.get('train', 0)} / {split_info.get('val', 0)} / {split_info.get('test', 0)}",
-                "cạnh dương",
+                "5 seeds độc lập",
             )
 
             fig = go.Figure()
-            metric_cols = ["AUC", "AP", "F1-Score", "Direction Accuracy"]
-            palette = ["#2563eb", "#0891b2", "#16a34a", "#ea580c"]
-            for m_col, color in zip(metric_cols, palette):
+            metric_specs = [
+                ("AUC", "AUC", "AUC_std", "#2563eb"),
+                ("AP", "AP", "AP_std", "#0891b2"),
+                ("F1-Score", "F1", "F1_std", "#16a34a"),
+                ("Direction Accuracy", "DirAcc", "DirAcc_std", "#ea580c"),
+            ]
+            for label, val_col, std_col, color in metric_specs:
                 fig.add_trace(
                     go.Bar(
-                        name=m_col,
+                        name=label,
                         x=df_metrics["Mô hình"],
-                        y=df_metrics[m_col],
-                        text=[f"{v:.3f}" for v in df_metrics[m_col]],
+                        y=df_metrics[val_col],
+                        error_y=dict(type="data", array=df_metrics[std_col], visible=True),
+                        text=[f"{v:.3f}" for v in df_metrics[val_col]],
                         textposition="auto",
                         marker_color=color,
                     )
                 )
             fig.update_layout(
                 barmode="group",
-                yaxis=dict(range=[0, 1.08], title="Giá trị chỉ số"),
-                xaxis=dict(title="Kiến trúc GNN + LLM (paraphrase-multilingual-MiniLM-L12-v2)"),
+                yaxis=dict(range=[0, 1.10], title="Giá trị trung bình (5 seeds ± độ lệch chuẩn)"),
+                xaxis=dict(title="4 Kiến trúc GNN + Sentence-Embedding Transformer"),
                 height=420,
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                 margin=dict(l=20, r=20, t=40, b=20),
             )
             st.plotly_chart(fig, use_container_width=True)
 
-            st.dataframe(
-                df_metrics.style.format(
-                    {
-                        "AUC": "{:.4f}",
-                        "AP": "{:.4f}",
-                        "F1-Score": "{:.4f}",
-                        "Direction Accuracy": "{:.4f}",
-                        "Ngưỡng tối ưu (Val)": "{:.2f}",
-                    }
-                ),
-                use_container_width=True,
-                hide_index=True,
+            display_df = pd.DataFrame(
+                {
+                    "Mô hình": df_metrics["Mô hình"],
+                    "AUC (Mean ± Std)": [f"{r['AUC']:.4f} ± {r['AUC_std']:.4f}" for _, r in df_metrics.iterrows()],
+                    "AP (Mean ± Std)": [f"{r['AP']:.4f} ± {r['AP_std']:.4f}" for _, r in df_metrics.iterrows()],
+                    "F1 (Mean ± Std)": [f"{r['F1']:.4f} ± {r['F1_std']:.4f}" for _, r in df_metrics.iterrows()],
+                    "DirAcc (Mean ± Std)": [f"{r['DirAcc']:.4f} ± {r['DirAcc_std']:.4f}" for _, r in df_metrics.iterrows()],
+                    "AUC (Mẫu đảo chiều)": [f"{r['AUC (Đảo chiều)']:.4f}" for _, r in df_metrics.iterrows()],
+                    "AUC (Mẫu ngẫu nhiên)": [f"{r['AUC (Ngẫu nhiên)']:.4f}" for _, r in df_metrics.iterrows()],
+                    "Bất đối xứng": df_metrics["Bất đối xứng"],
+                }
             )
+            st.dataframe(display_df, use_container_width=True, hide_index=True)
 
-            with st.expander("📝 Gợi ý đọc hiểu kết quả để đưa vào báo cáo"):
-                st.markdown(
-                    f"""
-                    - **Độ chính xác chiều (`Direction Accuracy`):** Đạt từ **{df_metrics['Direction Accuracy'].min()*100:.1f}%** đến **{df_metrics['Direction Accuracy'].max()*100:.1f}%**, vượt xa ngưỡng đoán ngẫu nhiên 50% của các mô hình giải mã đối xứng — chứng minh công thức ghép bất đối xứng $[z_A, z_B, z_A - z_B, z_A \\odot z_B]$ kết hợp mẫu âm đảo chiều $(B, A)$ hoạt động hiệu quả.
-                    - **Chống rò rỉ dữ liệu:** Toàn bộ đồ thị truyền tin lúc huấn luyện và kiểm thử chỉ nhìn thấy `{split_info.get('train', 0)}` cạnh tập Train; `{split_info.get('test', 0)}` cạnh tập Test hoàn toàn ẩn danh cho tới bước đánh giá cuối.
-                    """
-                )
+        ablation_data = load_ablation_data(predictor.artifacts_dir)
+        if ablation_data:
+            st.divider()
+            ab_col, cs_col = st.columns([1.45, 1.0])
+            with ab_col:
+                st.markdown("#### 🔬 Nghiên cứu cắt bỏ (Ablation Study — 5 Seeds)")
+                ab_rows = ablation_data.get("ablation", [])
+                if ab_rows:
+                    ab_df = pd.DataFrame(
+                        [
+                            {
+                                "Biến thể thực nghiệm": r["variant"],
+                                "AUC": f"{r['auc']:.4f} ± {r['auc_std']:.4f}",
+                                "AP": f"{r['ap']:.4f} ± {r['ap_std']:.4f}",
+                                "F1": f"{r['f1']:.4f} ± {r['f1_std']:.4f}",
+                                "DirAcc": f"{r['direction_accuracy']:.4f} ± {r['direction_accuracy_std']:.4f}",
+                            }
+                            for r in ab_rows
+                        ]
+                    )
+                    st.dataframe(ab_df, use_container_width=True, hide_index=True)
+            with cs_col:
+                st.markdown("#### 🧊 Kiểm chứng Cold-Start (Ẩn hoàn toàn 15% nút)")
+                cs = ablation_data.get("cold_start_node_holdout", {})
+                if cs:
+                    st.info(
+                        f"Đánh giá trung bình **{cs.get('avg_unseen_nodes', 0)} nút mới tinh** "
+                        f"({cs.get('avg_cold_test_edges', 0)} cạnh test qua 5 seeds) bằng cầu nối Top-3 Cosine Bridge:"
+                    )
+                    c_a, c_b = st.columns(2)
+                    c_a.metric("Cold-Start AUC", f"{cs.get('auc', 0):.4f} ± {cs.get('auc_std', 0):.3f}")
+                    c_b.metric("Cold-Start DirAcc", f"{cs.get('direction_accuracy', 0)*100:.1f}% ± {cs.get('direction_accuracy_std', 0)*100:.1f}%")
+                    c_c, c_d = st.columns(2)
+                    c_c.metric("Cold-Start AP", f"{cs.get('ap', 0):.4f} ± {cs.get('ap_std', 0):.3f}")
+                    c_d.metric("Cold-Start F1", f"{cs.get('f1', 0):.4f} ± {cs.get('f1_std', 0):.3f}")
 
     # =====================================================================
     # TAB 2: POC PAIRWISE DIRECTION PREDICTION (SUPPORTS COLD-START)
@@ -336,7 +428,6 @@ def main() -> None:
         }
         option_labels = list(node_options.keys())
 
-        # Quick demo preset buttons
         st.markdown("**Kịch bản Demo nhanh cho Hội đồng:**")
         d1, d2, d3 = st.columns(3)
         if d1.button("📌 Ca 1: Cặp thuận chiều (Có sẵn)", use_container_width=True):
@@ -375,7 +466,9 @@ def main() -> None:
             elif option_labels:
                 st.session_state["poc_sel_a"] = option_labels[0]
             st.session_state["poc_new_name_b"] = "Mô hình Ngôn ngữ Đa phương thức (VLM)"
-            st.session_state["poc_new_desc_b"] = "Kiến trúc kết hợp bộ mã hóa hình ảnh với Transformer và cơ chế Attention để suy luận đồng thời ảnh và văn bản."
+            st.session_state["poc_new_desc_b"] = (
+                "Kiến trúc kết hợp bộ mã hóa hình ảnh với Transformer và cơ chế Attention để suy luận đồng thời ảnh và văn bản."
+            )
             st.session_state["poc_new_syl_b"] = "Chuyên đề AI nâng cao - Chương 14: Kết hợp Vision Encoder và LLM Transformer."
             st.session_state["poc_new_chap_b"] = 14
 
@@ -417,7 +510,7 @@ def main() -> None:
         concept_b = concept_input_card(col_b, "b", "Khái niệm B", min(4, max(0, len(option_labels) - 1)))
 
         thr_poc = st.slider(
-            "Ngưỡng xác suất kết luận θ",
+            "Ngưỡng điểm dự đoán kết luận θ",
             min_value=0.30,
             max_value=0.85,
             value=float(predictor.best_threshold),
@@ -436,8 +529,8 @@ def main() -> None:
                 st.warning(f"### Kết luận: {res['conclusion']}")
 
             m1, m2, m3 = st.columns(3)
-            m1.metric(f"Xác suất P(A → B)", f"{res['p_ab']*100:.2f}%")
-            m2.metric(f"Xác suất P(B → A)", f"{res['p_ba']*100:.2f}%")
+            m1.metric("Điểm dự đoán A → B", f"{res['p_ab']*100:.2f}%")
+            m2.metric("Điểm dự đoán B → A", f"{res['p_ba']*100:.2f}%")
             m3.metric("Độ chênh bất đối xứng", f"{res['asymmetry_gap']*100:.2f}%")
 
             st.write("**So sánh trực quan hai chiều:**")
@@ -455,7 +548,7 @@ def main() -> None:
                 st.caption(f"🔎 {gt_map.get(res['ground_truth'], res['ground_truth'])}")
 
             if res["bridges_a"] or res["bridges_b"]:
-                with st.expander("🌉 Cầu nối ngữ nghĩa Top-3 cho Khái niệm mới (Cold-start)"):
+                with st.expander("🌉 Cầu nối ngữ nghĩa Top-3 cho Khái niệm mới (Heuristic Inductive Bridge)"):
                     if res["bridges_a"]:
                         st.write(f"**Khái niệm A ({res['concept_a']['name']})** nối tạm tới:")
                         st.dataframe(pd.DataFrame(res["bridges_a"]), use_container_width=True, hide_index=True)
@@ -464,10 +557,19 @@ def main() -> None:
                         st.dataframe(pd.DataFrame(res["bridges_b"]), use_container_width=True, hide_index=True)
 
     # =====================================================================
-    # TAB 3: SEMI-AUTOMATIC CONCEPT MAP BUILDER (HUMAN-IN-THE-LOOP)
+    # TAB 3: SEMI-AUTOMATIC CONCEPT MAP BUILDER (WITH HARD DAG GATE)
     # =====================================================================
     with tab3:
-        st.subheader("Xây dựng Bản đồ Khái niệm Bán tự động (AI Gợi ý — Giảng viên Duyệt)")
+        st.subheader("Xây dựng Bản đồ Khái niệm Bán tự động (AI Gợi ý — Giảng viên Duyệt & Chặn Chu trình)")
+
+        if "dag_gate_msg" in st.session_state:
+            lvl, msg_txt = st.session_state.pop("dag_gate_msg")
+            if lvl == "error":
+                st.error(msg_txt)
+            elif lvl == "success":
+                st.success(msg_txt)
+            else:
+                st.warning(msg_txt)
 
         left_ctrl, right_graph = st.columns([1.05, 1.55])
 
@@ -517,7 +619,7 @@ def main() -> None:
             st.caption(f"Đang có **{len(st.session_state['map_nodes'])}** khái niệm trên bản đồ.")
 
             st.markdown("#### 2️⃣ AI Gợi ý liên kết tiên quyết")
-            thr_suggest = st.slider("Ngưỡng độ tự tin gợi ý", 0.40, 0.90, 0.65, 0.05)
+            thr_suggest = st.slider("Ngưỡng điểm tin cậy gợi ý", 0.40, 0.90, 0.65, 0.05)
             if st.button("✨ AI Gợi ý bản đồ tiên quyết", type="primary", use_container_width=True):
                 map_nodes = st.session_state["map_nodes"]
                 query_items: list[str | dict[str, Any]] = [
@@ -525,7 +627,6 @@ def main() -> None:
                     for n in map_nodes
                 ]
                 suggested = predictor.suggest_concept_map(query_items, threshold=thr_suggest, max_edges=45)
-                # Keep already approved edges; merge fresh AI suggestions that don't collide.
                 approved_only = [e for e in st.session_state["map_edges"] if e["status"] == "approved"]
                 approved_pairs = {(e["source_id"], e["target_id"]) for e in approved_only}
                 merged = list(approved_only)
@@ -535,7 +636,7 @@ def main() -> None:
                 st.session_state["map_edges"] = merged
                 st.rerun()
 
-            st.markdown("#### 3️⃣ Giảng viên tinh chỉnh & Thêm tay")
+            st.markdown("#### 3️⃣ Giảng viên tinh chỉnh (Hard DAG Gate)")
             cur_nodes = st.session_state["map_nodes"]
             id_to_name_map = {str(n["node_id"]): str(n["name"]) for n in cur_nodes}
             cur_ids = list(id_to_name_map.keys())
@@ -545,13 +646,16 @@ def main() -> None:
                 man_src = mc1.selectbox("Tiên quyết (A)", options=cur_ids, format_func=lambda x: id_to_name_map[x], key="man_src")
                 man_dst = mc2.selectbox("Phụ thuộc (B)", options=cur_ids, index=min(1, len(cur_ids) - 1), format_func=lambda x: id_to_name_map[x], key="man_dst")
                 if mc3.button("➕ Nối", use_container_width=True):
-                    if man_src != man_dst:
+                    if man_src == man_dst:
+                        st.session_state["dag_gate_msg"] = ("error", "⛔ Không thể tự nối khái niệm vào chính nó.")
+                        st.rerun()
+                    else:
                         exists = any(
                             e["source_id"] == man_src and e["target_id"] == man_dst
                             for e in st.session_state["map_edges"]
                         )
                         if not exists:
-                            st.session_state["map_edges"].append(
+                            candidate = list(st.session_state["map_edges"]) + [
                                 {
                                     "source_id": man_src,
                                     "source_name": id_to_name_map[man_src],
@@ -560,16 +664,51 @@ def main() -> None:
                                     "confidence": 1.0,
                                     "status": "approved",
                                 }
-                            )
+                            ]
+                            is_ok, cyc = check_approved_dag_candidate(cur_ids, candidate)
+                            if not is_ok:
+                                cyc_str = " → ".join(id_to_name_map.get(c, c) for c in cyc)
+                                st.session_state["dag_gate_msg"] = (
+                                    "error",
+                                    f"⛔ DAG Gate đã chặn thao tác thêm cạnh vì gây chu trình: {cyc_str}",
+                                )
+                            else:
+                                st.session_state["map_edges"] = candidate
                             st.rerun()
 
             cur_edges = st.session_state["map_edges"]
             if cur_edges:
                 b1, b2 = st.columns(2)
-                if b1.button("✅ Duyệt tất cả gợi ý", use_container_width=True):
-                    for e in st.session_state["map_edges"]:
-                        e["status"] = "approved"
+                if b1.button("✅ Duyệt gợi ý hợp lệ (lọc chu trình)", use_container_width=True):
+                    working = [dict(e) for e in st.session_state["map_edges"]]
+                    approved_count = 0
+                    skipped_count = 0
+                    # Sort indices so highest-confidence suggestions are approved first.
+                    sug_indices = sorted(
+                        [i for i, e in enumerate(working) if e["status"] != "approved"],
+                        key=lambda i: -float(working[i]["confidence"]),
+                    )
+                    for i in sug_indices:
+                        working[i]["status"] = "approved"
+                        is_ok, _ = check_approved_dag_candidate(cur_ids, working)
+                        if is_ok:
+                            approved_count += 1
+                        else:
+                            working[i]["status"] = "suggested"
+                            skipped_count += 1
+                    st.session_state["map_edges"] = working
+                    if skipped_count > 0:
+                        st.session_state["dag_gate_msg"] = (
+                            "warning",
+                            f"⚠️ Đã duyệt {approved_count} cạnh hợp lệ và tự động giữ lại {skipped_count} cạnh có nguy cơ tạo chu trình để giảng viên xem xét.",
+                        )
+                    else:
+                        st.session_state["dag_gate_msg"] = (
+                            "success",
+                            f"✅ Đã duyệt toàn bộ {approved_count} cạnh gợi ý — đồ thị đạt chuẩn DAG!",
+                        )
                     st.rerun()
+
                 if b2.button("🗑️ Xóa toàn bộ cạnh", use_container_width=True):
                     st.session_state["map_edges"] = []
                     st.rerun()
@@ -584,15 +723,38 @@ def main() -> None:
                     )
                     if edge["status"] != "approved":
                         if ec2.button("✓", key=f"app_{idx}", help="Duyệt cạnh này"):
-                            st.session_state["map_edges"][idx]["status"] = "approved"
+                            candidate = [dict(e) for e in st.session_state["map_edges"]]
+                            candidate[idx]["status"] = "approved"
+                            is_ok, cyc = check_approved_dag_candidate(cur_ids, candidate)
+                            if not is_ok:
+                                cyc_str = " → ".join(id_to_name_map.get(c, c) for c in cyc)
+                                st.session_state["dag_gate_msg"] = (
+                                    "error",
+                                    f"⛔ DAG Gate chặn duyệt cạnh này vì tạo chu trình: {cyc_str}",
+                                )
+                            else:
+                                st.session_state["map_edges"] = candidate
                             st.rerun()
                     else:
                         ec2.write("✓")
+
                     if ec3.button("⇄", key=f"rev_{idx}", help="Đảo chiều mũi tên"):
-                        e = st.session_state["map_edges"][idx]
+                        candidate = [dict(e) for e in st.session_state["map_edges"]]
+                        e = candidate[idx]
                         e["source_id"], e["target_id"] = e["target_id"], e["source_id"]
                         e["source_name"], e["target_name"] = e["target_name"], e["source_name"]
+                        if e["status"] == "approved":
+                            is_ok, cyc = check_approved_dag_candidate(cur_ids, candidate)
+                            if not is_ok:
+                                cyc_str = " → ".join(id_to_name_map.get(c, c) for c in cyc)
+                                st.session_state["dag_gate_msg"] = (
+                                    "error",
+                                    f"⛔ DAG Gate chặn đảo chiều vì tạo chu trình: {cyc_str}",
+                                )
+                                st.rerun()
+                        st.session_state["map_edges"] = candidate
                         st.rerun()
+
                     if ec4.button("✕", key=f"del_{idx}", help="Xóa cạnh"):
                         st.session_state["map_edges"].pop(idx)
                         st.rerun()
@@ -602,8 +764,12 @@ def main() -> None:
         with right_graph:
             cur_nodes = st.session_state["map_nodes"]
             cur_edges = st.session_state["map_edges"]
-            dag_check = PrerequisitePredictor.check_dag(
+            all_dag_check = PrerequisitePredictor.check_dag(
                 [str(n["node_id"]) for n in cur_nodes], cur_edges
+            )
+            approved_edges = [e for e in cur_edges if e.get("status") == "approved"]
+            approved_dag_check = PrerequisitePredictor.check_dag(
+                [str(n["node_id"]) for n in cur_nodes], approved_edges
             )
 
             st.markdown(
@@ -612,27 +778,31 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
 
-            graph_html = render_pyvis_graph(cur_nodes, cur_edges, dag_check["cycle"])
+            graph_html = render_pyvis_graph(cur_nodes, cur_edges, all_dag_check["cycle"])
             components.html(graph_html, height=515, scrolling=True)
 
-            st.markdown("#### 4️⃣ Kiểm tra chu trình (DAG Check) & Xuất bản đồ")
-            if dag_check["is_dag"]:
-                name_lookup = {str(n["node_id"]): str(n["name"]) for n in cur_nodes}
-                topo_names = [name_lookup.get(nid, nid) for nid in dag_check["topological_order"]]
-                st.success("✅ **Hợp lệ (DAG):** Đồ thị không có chu trình nghịch lý!")
+            st.markdown("#### 4️⃣ Kiểm tra chu trình (DAG Gate) & Xuất bản đồ")
+            name_lookup = {str(n["node_id"]): str(n["name"]) for n in cur_nodes}
+
+            if all_dag_check["is_dag"]:
+                topo_names = [name_lookup.get(nid, nid) for nid in all_dag_check["topological_order"]]
+                st.success("✅ **Hợp lệ (DAG):** Toàn bộ bản đồ (đã duyệt + gợi ý) không có chu trình nghịch lý!")
                 with st.expander("📚 Xem thứ tự giảng dạy đề xuất (Topological Order)"):
                     st.write(" → ".join(topo_names))
             else:
-                name_lookup = {str(n["node_id"]): str(n["name"]) for n in cur_nodes}
-                cyc_names = " → ".join(name_lookup.get(nid, nid) for nid in dag_check["cycle"])
-                st.error(f"⛔ **Phát hiện chu trình vi phạm DAG:** {cyc_names}. Hãy đảo chiều hoặc xóa 1 cạnh trong vòng lặp!")
+                cyc_names = " → ".join(name_lookup.get(nid, nid) for nid in all_dag_check["cycle"])
+                st.error(
+                    f"⛔ **Phát hiện chu trình trong các cạnh đang hiển thị:** {cyc_names}. "
+                    "Hãy xóa hoặc đảo chiều cạnh gợi ý màu đỏ trước khi xuất bản đồ chính thức."
+                )
 
-            # Export buttons
+            export_allowed = bool(approved_dag_check["is_dag"] and all_dag_check["is_dag"])
+
             export_json = json.dumps(
                 {
                     "organization": predictor.display_name,
                     "model_used": model_name,
-                    "is_dag": dag_check["is_dag"],
+                    "is_dag": export_allowed,
                     "nodes": cur_nodes,
                     "edges": cur_edges,
                 },
@@ -647,21 +817,23 @@ def main() -> None:
 
             ex1, ex2, ex3 = st.columns(3)
             ex1.download_button(
-                "⬇️ Xuất JSON",
+                "⬇️ Xuất JSON (DAG Chính thức)" if export_allowed else "🔒 Khóa xuất JSON (Còn vòng lặp)",
                 data=export_json,
                 file_name="concept_map.json",
                 mime="application/json",
+                disabled=not export_allowed,
                 use_container_width=True,
             )
             ex2.download_button(
-                "⬇️ Xuất CSV Cạnh",
+                "⬇️ Xuất CSV (DAG Chính thức)" if export_allowed else "🔒 Khóa xuất CSV (Còn vòng lặp)",
                 data=csv_buf.getvalue(),
                 file_name="concept_map_edges.csv",
                 mime="text/csv",
+                disabled=not export_allowed,
                 use_container_width=True,
             )
             ex3.download_button(
-                "⬇️ Xuất HTML Tương tác",
+                "⬇️ Xuất HTML Xem trước",
                 data=graph_html,
                 file_name="concept_map.html",
                 mime="text/html",

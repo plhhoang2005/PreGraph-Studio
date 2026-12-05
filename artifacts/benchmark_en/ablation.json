@@ -1,0 +1,59 @@
+{
+  "dataset_id": "benchmark_en",
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46
+  ],
+  "ablation": [
+    {
+      "variant": "2. LLM-Only (MLP, no GNN/Chapter)",
+      "auc": 0.9555,
+      "auc_std": 0.0143,
+      "ap": 0.9579,
+      "ap_std": 0.0113,
+      "f1": 0.8901,
+      "f1_std": 0.0266,
+      "direction_accuracy": 0.9368,
+      "direction_accuracy_std": 0.0235,
+      "auc_reversed_only": 0.9822,
+      "auc_reversed_only_std": 0.0103,
+      "auc_random_only": 0.9287,
+      "auc_random_only_std": 0.0209
+    },
+    {
+      "variant": "5. Full PreGraph (LLM + GATv2)",
+      "auc": 0.9473,
+      "auc_std": 0.0139,
+      "ap": 0.9498,
+      "ap_std": 0.0145,
+      "f1": 0.8557,
+      "f1_std": 0.0099,
+      "direction_accuracy": 0.9309,
+      "direction_accuracy_std": 0.0296,
+      "auc_reversed_only": 0.9738,
+      "auc_reversed_only_std": 0.0098,
+      "auc_random_only": 0.9209,
+      "auc_random_only_std": 0.0189
+    }
+  ],
+  "cold_start_node_holdout": {
+    "auc": 0.7918,
+    "auc_std": 0.0512,
+    "ap": 0.8066,
+    "ap_std": 0.0434,
+    "f1": 0.5903,
+    "f1_std": 0.144,
+    "direction_accuracy": 0.7769,
+    "direction_accuracy_std": 0.0669,
+    "auc_reversed_only": 0.832,
+    "auc_reversed_only_std": 0.0395,
+    "auc_random_only": 0.7517,
+    "auc_random_only_std": 0.0773,
+    "seeds": 5,
+    "avg_unseen_nodes": 31.0,
+    "avg_cold_test_edges": 253.8
+  }
+}
