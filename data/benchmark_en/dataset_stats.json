@@ -1,0 +1,12 @@
+{
+  "dataset_id": "benchmark_en",
+  "source": "Yale-LILY/LectureBank",
+  "num_nodes": 208,
+  "raw_positive_edges": 913,
+  "symmetric_edges_removed": 12,
+  "cycle_edges_removed": 0,
+  "final_dag_edges": 901,
+  "cut_ratio": 0.0131,
+  "max_chapter_order": 10,
+  "lang": "en"
+}

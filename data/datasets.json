@@ -1,0 +1,27 @@
+{
+  "default_dataset": "hutech_cntt",
+  "datasets": [
+    {
+      "id": "hutech_cntt",
+      "display_name": "CNTT HUTECH (Giáo trình Tiếng Việt)",
+      "organization": "Khoa Công nghệ Thông tin - ĐH Công nghệ TP.HCM (HUTECH)",
+      "lang": "vi",
+      "nodes_path": "data/hutech_cntt/nodes.csv",
+      "edges_path": "data/hutech_cntt/edges.csv",
+      "artifacts_dir": "artifacts/hutech_cntt",
+      "description": "Đồ thị tri thức các học phần cốt lõi ngành CNTT HUTECH (MAT104, CMP164, COS120, CMP167, COS135, COS101, COS137, COS138, CMP172, AI/ML/DL/GNN).",
+      "source": "Khung CTĐT & Mục lục giáo trình Khoa CNTT HUTECH"
+    },
+    {
+      "id": "benchmark_en",
+      "display_name": "Yale LectureBank (Benchmark Quốc tế - Tiếng Anh)",
+      "organization": "Yale LILY Lab (ACL 2019 Benchmark)",
+      "lang": "en",
+      "nodes_path": "data/benchmark_en/nodes.csv",
+      "edges_path": "data/benchmark_en/edges.csv",
+      "artifacts_dir": "artifacts/benchmark_en",
+      "description": "Bộ dữ liệu chuẩn quốc tế gồm 208 khái niệm NLP/AI từ bài giảng đại học (Yale, Stanford, CMU) đã được làm sạch thành DAG.",
+      "source": "https://github.com/Yale-LILY/LectureBank"
+    }
+  ]
+}

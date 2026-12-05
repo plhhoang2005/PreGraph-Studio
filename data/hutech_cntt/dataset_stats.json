@@ -1,0 +1,14 @@
+{
+  "dataset_id": "hutech_cntt",
+  "num_nodes": 125,
+  "num_edges": 250,
+  "domains": [
+    "ai_ml",
+    "database",
+    "math",
+    "oop_se",
+    "programming",
+    "systems_net"
+  ],
+  "lang": "vi"
+}
