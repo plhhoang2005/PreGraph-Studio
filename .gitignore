@@ -10,6 +10,10 @@ dist/
 build/
 
 # Large model weights & cached embeddings (keep metrics.json tracked)
+artifacts/**/*.pt
+artifacts/**/*.pth
+artifacts/**/*.npy
+artifacts/**/*.bin
 artifacts/*.pt
 artifacts/*.pth
 artifacts/*.npy
