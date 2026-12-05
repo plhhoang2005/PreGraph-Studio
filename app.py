@@ -19,8 +19,16 @@ SRC_DIR = Path(__file__).resolve().parent / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from config import MODEL_NAMES, load_datasets_registry
+from config import (
+    MODEL_NAMES,
+    ROOT_DIR,
+    load_datasets_registry,
+    register_dataset,
+    slugify_dataset_id,
+)
+from embedder import extract_embeddings
 from predictor import PrerequisitePredictor
+from train_eval import train_dataset
 
 st.set_page_config(
     page_title="PreGraph Studio — Dự đoán Quan hệ Tiên quyết GNN & LLM",
@@ -40,6 +48,99 @@ def load_ablation_data(artifacts_dir: Path) -> dict[str, Any]:
     if ab_path.exists():
         return json.loads(ab_path.read_text(encoding="utf-8"))
     return {}
+
+
+def build_csv_templates() -> tuple[str, str]:
+    """Generate clean template CSV strings for arbitrary organizations."""
+    nodes_buf = io.StringIO()
+    nw = csv.writer(nodes_buf)
+    nw.writerow(["node_id", "name", "description", "syllabus_text", "chapter_order", "domain", "lang"])
+    nw.writerow([
+        "C_01",
+        "Khái niệm nền tảng A",
+        "Mô tả ngắn gọn nội dung cốt lõi của khái niệm A.",
+        "Học phần X - Chương 1: Giới thiệu khái niệm nền tảng A.",
+        1,
+        "core_module",
+        "vi",
+    ])
+    nw.writerow([
+        "C_02",
+        "Khái niệm nâng cao B",
+        "Mô tả nội dung khái niệm B được xây dựng dựa trên kiến thức A.",
+        "Học phần X - Chương 2: Ứng dụng và mở rộng từ A sang B.",
+        2,
+        "core_module",
+        "vi",
+    ])
+
+    edges_buf = io.StringIO()
+    ew = csv.writer(edges_buf)
+    ew.writerow(["source_id", "target_id"])
+    ew.writerow(["C_01", "C_02"])
+    return nodes_buf.getvalue(), edges_buf.getvalue()
+
+
+def pick_dynamic_demo_pair(predictor: PrerequisitePredictor) -> tuple[str, str]:
+    """Select the clearest forward prerequisite pair from the active dataset dynamically."""
+    if len(predictor.edges_df) > 0:
+        best_pair: tuple[str, str] | None = None
+        best_margin = -2.0
+        for _, row in predictor.edges_df.head(25).iterrows():
+            s = str(row["source_id"]).strip()
+            t = str(row["target_id"]).strip()
+            if s in predictor.nodes_by_id and t in predictor.nodes_by_id:
+                res = predictor.predict_pair(s, t)
+                margin = float(res["p_ab"]) - float(res["p_ba"])
+                if margin > best_margin:
+                    best_margin = margin
+                    best_pair = (s, t)
+        if best_pair is not None:
+            return best_pair
+
+    ids = list(predictor.nodes_by_id.keys())
+    if len(ids) >= 2:
+        return ids[0], ids[1]
+    return ids[0], ids[0]
+
+
+def pick_dynamic_cold_start_sample(predictor: PrerequisitePredictor) -> tuple[str, dict[str, Any]]:
+    """Construct a language-matched unseen concept sample dynamically from active dataset."""
+    anchor_id = list(predictor.nodes_by_id.keys())[0]
+    if len(predictor.edges_df) > 0:
+        counts = predictor.edges_df["source_id"].astype(str).value_counts()
+        if len(counts) > 0:
+            top_id = str(counts.index[0]).strip()
+            if top_id in predictor.nodes_by_id:
+                anchor_id = top_id
+
+    anchor_row = predictor.nodes_by_id[anchor_id]
+    anchor_name = str(anchor_row["name"])
+    max_chap = int(predictor.nodes_df["chapter_order"].astype(float).max()) if len(predictor.nodes_df) else 10
+
+    if predictor.lang == "vi":
+        unseen = {
+            "name": f"Ứng dụng Nâng cao của {anchor_name}",
+            "description": (
+                f"Chuyên đề tổng hợp mở rộng từ {anchor_name}, kết hợp lý thuyết nền tảng với thiết kế hệ thống thực tiễn."
+            ),
+            "syllabus_text": (
+                f"Chương {max_chap + 1}: Chuyên đề nâng cao kế thừa trực tiếp kiến thức từ {anchor_name}."
+            ),
+            "chapter_order": max_chap + 1,
+        }
+    else:
+        unseen = {
+            "name": f"Advanced Applications of {anchor_name}",
+            "description": (
+                f"Graduate synthesis topic building directly upon {anchor_name} for real-world system modeling."
+            ),
+            "syllabus_text": (
+                f"Module {max_chap + 1}: Advanced topics extending {anchor_name}."
+            ),
+            "chapter_order": max_chap + 1,
+        }
+    return anchor_id, unseen
 
 
 def render_pyvis_graph(
@@ -140,12 +241,12 @@ def render_pyvis_graph(
 
 
 def init_map_state(predictor: PrerequisitePredictor, context_key: str) -> None:
-    """Initialize or reset Tab 3 session state when switching dataset/organization."""
+    """Initialize or reset Tab 3 session state dynamically from the active dataset."""
     if st.session_state.get("map_context_key") != context_key:
         st.session_state["map_context_key"] = context_key
         default_domains = sorted(predictor.nodes_df["domain"].astype(str).unique().tolist())
-        if "programming" in default_domains:
-            starter_df = predictor.nodes_df[predictor.nodes_df["domain"] == "programming"].head(12)
+        if default_domains:
+            starter_df = predictor.nodes_df[predictor.nodes_df["domain"].astype(str) == default_domains[0]].head(12)
         else:
             starter_df = predictor.nodes_df.head(12)
         st.session_state["map_nodes"] = [
@@ -174,13 +275,19 @@ def main() -> None:
     preset_entries = registry.get("datasets", [])
     preset_options = {entry["display_name"]: entry["id"] for entry in preset_entries}
     custom_option_label = "➕ Tải lên đề cương trường / tổ chức khác (CSV)"
+    all_source_options = list(preset_options.keys()) + [custom_option_label]
 
     with st.sidebar:
         st.header("⚙️ Cấu hình Tổ chức & Mô hình")
+        if "pending_source_choice" in st.session_state:
+            pending_choice = st.session_state.pop("pending_source_choice")
+            if pending_choice in all_source_options:
+                st.session_state["sidebar_source_choice"] = pending_choice
+
         source_choice = st.selectbox(
             "Chọn Bộ dữ liệu / Tổ chức",
-            options=list(preset_options.keys()) + [custom_option_label],
-            index=0,
+            options=all_source_options,
+            key="sidebar_source_choice",
         )
 
         is_custom_org = source_choice == custom_option_label
@@ -190,25 +297,42 @@ def main() -> None:
         upload_hash = "none"
 
         if is_custom_org:
-            custom_org_name = st.text_input("Tên trường / tổ chức", value="Khoa CNTT - Tổ chức mới")
-            base_lang = st.radio(
-                "Ngôn ngữ chính của đề cương",
-                options=["vi", "en"],
-                format_func=lambda x: (
-                    "Tiếng Việt (transfer từ trọng số CNTT HUTECH)"
-                    if x == "vi"
-                    else "Tiếng Anh (transfer từ trọng số LectureBank)"
-                ),
+            tpl_nodes, tpl_edges = build_csv_templates()
+            tc1, tc2 = st.columns(2)
+            tc1.download_button(
+                "⬇️ Mẫu nodes",
+                data=tpl_nodes,
+                file_name="nodes_template.csv",
+                mime="text/csv",
+                use_container_width=True,
             )
-            dataset_id = "hutech_cntt" if base_lang == "vi" else "benchmark_en"
+            tc2.download_button(
+                "⬇️ Mẫu edges",
+                data=tpl_edges,
+                file_name="edges_template.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+
+            custom_org_name = st.text_input("Tên trường / tổ chức", value="Khoa CNTT - Tổ chức mới")
+            fallback_label = st.selectbox(
+                "Bộ trọng số nền (dùng khi chỉ xem nhanh không train lại)",
+                options=list(preset_options.keys()),
+            )
+            dataset_id = preset_options[fallback_label]
+            has_true_chap = st.checkbox(
+                "Tệp nodes.csv có thứ tự chương giáo trình thật (chapter_order)",
+                value=True,
+            )
 
             up_nodes = st.file_uploader("Tải lên nodes.csv (7 cột chuẩn)", type=["csv"])
-            up_edges = st.file_uploader("Tải lên edges.csv (tùy chọn)", type=["csv"])
+            up_edges = st.file_uploader("Tải lên edges.csv (tùy chọn để xem, bắt buộc để train riêng)", type=["csv"])
 
             if up_nodes is not None:
                 nodes_bytes = up_nodes.getvalue()
                 hasher = hashlib.md5(nodes_bytes)
                 custom_nodes_df = pd.read_csv(io.BytesIO(nodes_bytes), encoding="utf-8-sig")
+                edges_bytes = b""
                 if up_edges is not None:
                     edges_bytes = up_edges.getvalue()
                     hasher.update(edges_bytes)
@@ -221,6 +345,42 @@ def main() -> None:
                     st.stop()
                 else:
                     st.success(f"Dữ liệu hợp lệ: {len(custom_nodes_df)} khái niệm, chuẩn DAG!")
+
+                if custom_edges_df is not None and len(custom_edges_df) >= 15:
+                    if st.button("🚀 Lưu tổ chức & Huấn luyện 4 mô hình GNN riêng", type="primary", use_container_width=True):
+                        new_id = slugify_dataset_id(custom_org_name)
+                        new_data_dir = ROOT_DIR / "data" / new_id
+                        new_art_dir = ROOT_DIR / "artifacts" / new_id
+                        new_data_dir.mkdir(parents=True, exist_ok=True)
+                        new_art_dir.mkdir(parents=True, exist_ok=True)
+
+                        custom_nodes_df.to_csv(new_data_dir / "nodes.csv", index=False, encoding="utf-8")
+                        custom_edges_df.to_csv(new_data_dir / "edges.csv", index=False, encoding="utf-8")
+
+                        detected_lang = str(custom_nodes_df["lang"].iloc[0]).strip().lower()
+                        display_label = f"{custom_org_name} ({'Tiếng Việt' if detected_lang == 'vi' else 'Tiếng Anh'})"
+                        register_dataset(
+                            {
+                                "id": new_id,
+                                "display_name": display_label,
+                                "organization": custom_org_name,
+                                "lang": detected_lang if detected_lang in {"vi", "en"} else "vi",
+                                "has_true_syllabus_order": bool(has_true_chap),
+                                "nodes_path": f"data/{new_id}/nodes.csv",
+                                "edges_path": f"data/{new_id}/edges.csv",
+                                "artifacts_dir": f"artifacts/{new_id}",
+                                "description": f"Bộ dữ liệu tải lên cho {custom_org_name}.",
+                                "source": "User uploaded CSV",
+                            }
+                        )
+                        with st.spinner(f"Đang trích xuất vector & huấn luyện 4 mô hình GNN cho {custom_org_name}..."):
+                            extract_embeddings(new_id)
+                            train_dataset(new_id, epochs=100)
+                        st.cache_resource.clear()
+                        st.session_state["pending_source_choice"] = display_label
+                        st.rerun()
+                elif custom_edges_df is not None:
+                    st.caption("Cần tối thiểu 15 cạnh trong `edges.csv` để huấn luyện 4 mô hình GNN riêng.")
             else:
                 st.info("Hãy tải file `nodes.csv` của tổ chức bạn, hoặc chọn bộ dữ liệu nạp sẵn ở trên.")
         else:
@@ -278,7 +438,8 @@ def main() -> None:
         if is_custom_org and custom_nodes_df is not None:
             st.warning(
                 "⚠️ **Lưu ý:** Dữ liệu bạn vừa tải lên đang chạy ở chế độ suy luận chuyển giao (*Transfer Inference*). "
-                "Các chỉ số bên dưới là kết quả đánh giá của **bộ trọng số pretrained nền**, không phải kết quả đo trên dữ liệu bạn vừa tải lên."
+                "Các chỉ số bên dưới là kết quả đánh giá của **bộ trọng số pretrained nền**, không phải kết quả đo trên dữ liệu bạn vừa tải lên. "
+                "Hãy bấm **'Lưu tổ chức & Huấn luyện 4 mô hình GNN riêng'** ở thanh bên để có bảng đánh giá riêng."
             )
 
         st.caption(
@@ -417,7 +578,7 @@ def main() -> None:
                     c_d.metric("Cold-Start F1", f"{cs.get('f1', 0):.4f} ± {cs.get('f1_std', 0):.3f}")
 
     # =====================================================================
-    # TAB 2: POC PAIRWISE DIRECTION PREDICTION (SUPPORTS COLD-START)
+    # TAB 2: POC PAIRWISE DIRECTION PREDICTION (DYNAMIC DEMOS + COLD-START)
     # =====================================================================
     with tab2:
         st.subheader("PoC: Nhập hai khái niệm và dự đoán hướng quan hệ tiên quyết ($A \\to B$ vs $B \\to A$)")
@@ -428,49 +589,32 @@ def main() -> None:
         }
         option_labels = list(node_options.keys())
 
-        st.markdown("**Kịch bản Demo nhanh cho Hội đồng:**")
+        st.markdown("**Kịch bản Demo nhanh (tự động trích từ bộ dữ liệu đang mở):**")
         d1, d2, d3 = st.columns(3)
         if d1.button("📌 Ca 1: Cặp thuận chiều (Có sẵn)", use_container_width=True):
-            if "MTH_17" in predictor.nodes_by_id and "AI_09" in predictor.nodes_by_id:
-                st.session_state["poc_mode_a"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_mode_b"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id['MTH_17']['name']} (MTH_17)"
-                st.session_state["poc_sel_b"] = f"{predictor.nodes_by_id['AI_09']['name']} (AI_09)"
-            elif len(predictor.edges_df) > 0:
-                r0 = predictor.edges_df.iloc[0]
-                s, t = str(r0["source_id"]), str(r0["target_id"])
-                st.session_state["poc_mode_a"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_mode_b"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id[s]['name']} ({s})"
-                st.session_state["poc_sel_b"] = f"{predictor.nodes_by_id[t]['name']} ({t})"
+            s, t = pick_dynamic_demo_pair(predictor)
+            st.session_state["poc_mode_a"] = "Chọn khái niệm có sẵn"
+            st.session_state["poc_mode_b"] = "Chọn khái niệm có sẵn"
+            st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id[s]['name']} ({s})"
+            st.session_state["poc_sel_b"] = f"{predictor.nodes_by_id[t]['name']} ({t})"
 
         if d2.button("🔄 Ca 2: Cặp đảo chiều ngược", use_container_width=True):
-            if "AI_24" in predictor.nodes_by_id and "MTH_17" in predictor.nodes_by_id:
-                st.session_state["poc_mode_a"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_mode_b"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id['AI_24']['name']} (AI_24)"
-                st.session_state["poc_sel_b"] = f"{predictor.nodes_by_id['MTH_17']['name']} (MTH_17)"
-            elif len(predictor.edges_df) > 1:
-                r1 = predictor.edges_df.iloc[1]
-                s, t = str(r1["source_id"]), str(r1["target_id"])
-                st.session_state["poc_mode_a"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_mode_b"] = "Chọn khái niệm có sẵn"
-                st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id[t]['name']} ({t})"
-                st.session_state["poc_sel_b"] = f"{predictor.nodes_by_id[s]['name']} ({s})"
+            s, t = pick_dynamic_demo_pair(predictor)
+            st.session_state["poc_mode_a"] = "Chọn khái niệm có sẵn"
+            st.session_state["poc_mode_b"] = "Chọn khái niệm có sẵn"
+            # True reverse of Ca 1 so B -> A is guaranteed
+            st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id[t]['name']} ({t})"
+            st.session_state["poc_sel_b"] = f"{predictor.nodes_by_id[s]['name']} ({s})"
 
         if d3.button("✨ Ca 3: Khái niệm mới (Cold-start)", use_container_width=True):
+            anchor_id, unseen = pick_dynamic_cold_start_sample(predictor)
             st.session_state["poc_mode_a"] = "Chọn khái niệm có sẵn"
             st.session_state["poc_mode_b"] = "Nhập khái niệm mới (Cold-start)"
-            if "AI_19" in predictor.nodes_by_id:
-                st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id['AI_19']['name']} (AI_19)"
-            elif option_labels:
-                st.session_state["poc_sel_a"] = option_labels[0]
-            st.session_state["poc_new_name_b"] = "Mô hình Ngôn ngữ Đa phương thức (VLM)"
-            st.session_state["poc_new_desc_b"] = (
-                "Kiến trúc kết hợp bộ mã hóa hình ảnh với Transformer và cơ chế Attention để suy luận đồng thời ảnh và văn bản."
-            )
-            st.session_state["poc_new_syl_b"] = "Chuyên đề AI nâng cao - Chương 14: Kết hợp Vision Encoder và LLM Transformer."
-            st.session_state["poc_new_chap_b"] = 14
+            st.session_state["poc_sel_a"] = f"{predictor.nodes_by_id[anchor_id]['name']} ({anchor_id})"
+            st.session_state["poc_new_name_b"] = unseen["name"]
+            st.session_state["poc_new_desc_b"] = unseen["description"]
+            st.session_state["poc_new_syl_b"] = unseen["syllabus_text"]
+            st.session_state["poc_new_chap_b"] = unseen["chapter_order"]
 
         col_a, col_b = st.columns(2)
 
@@ -683,7 +827,6 @@ def main() -> None:
                     working = [dict(e) for e in st.session_state["map_edges"]]
                     approved_count = 0
                     skipped_count = 0
-                    # Sort indices so highest-confidence suggestions are approved first.
                     sug_indices = sorted(
                         [i for i, e in enumerate(working) if e["status"] != "approved"],
                         key=lambda i: -float(working[i]["confidence"]),

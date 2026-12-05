@@ -1,6 +1,8 @@
 """Shared configuration and dataset registry helpers for PreGraph Studio."""
 
 import json
+import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -38,3 +40,33 @@ def get_dataset_config(
             return resolved
     available = [entry["id"] for entry in registry.get("datasets", [])]
     raise KeyError(f"Unknown dataset_id '{dataset_id}'. Available: {available}")
+
+
+def slugify_dataset_id(name: str) -> str:
+    """Convert an arbitrary Vietnamese or English organization name into a clean folder ID."""
+    normalized = unicodedata.normalize("NFKD", name.strip().lower())
+    ascii_str = "".join(ch for ch in normalized if not unicodedata.combining(ch))
+    ascii_str = ascii_str.replace("đ", "d")
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_str).strip("_")
+    return slug or "custom_org"
+
+
+def register_dataset(
+    entry: dict[str, Any], config_path: Path = DATASETS_CONFIG_PATH
+) -> dict[str, Any]:
+    """Insert or update a dataset entry in data/datasets.json."""
+    registry = load_datasets_registry(config_path)
+    datasets = registry.get("datasets", [])
+    updated = False
+    for idx, existing in enumerate(datasets):
+        if existing["id"] == entry["id"]:
+            datasets[idx] = entry
+            updated = True
+            break
+    if not updated:
+        datasets.append(entry)
+    registry["datasets"] = datasets
+    config_path.write_text(
+        json.dumps(registry, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return entry

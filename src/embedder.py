@@ -61,9 +61,8 @@ def extract_embeddings(dataset_id: str, model_name: str = EMBEDDING_MODEL_NAME) 
     artifacts_dir: Path = cfg["artifacts_abs"]
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-    # For benchmark_en, chapter_order reflects topological layering from edges,
-    # so exclude it from features to prevent topological leakage.
-    has_true_syllabus_order = dataset_id != "benchmark_en"
+    # Read whether chapter_order represents true syllabus order from dataset registry
+    has_true_syllabus_order = bool(cfg.get("has_true_syllabus_order", True))
 
     rows: list[dict[str, str]] = []
     with nodes_path.open("r", encoding="utf-8-sig", newline="") as f:
