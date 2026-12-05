@@ -1,0 +1,10 @@
+torch
+torch-geometric
+sentence-transformers
+scikit-learn
+networkx
+pandas
+numpy
+streamlit
+pyvis
+plotly

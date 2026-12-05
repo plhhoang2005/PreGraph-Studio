@@ -1,0 +1,49 @@
+{
+  "dataset_id": "hutech_cntt",
+  "display_name": "CNTT HUTECH (Giáo trình Tiếng Việt)",
+  "seed": 42,
+  "split": {
+    "train": 175,
+    "val": 37,
+    "test": 38
+  },
+  "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "models": {
+    "GCN": {
+      "auc": 0.7812,
+      "ap": 0.8153,
+      "f1": 0.5714,
+      "direction_accuracy": 0.7895,
+      "max_sym_diff": 0.9752,
+      "best_threshold": 0.3,
+      "asymmetry_verified": true
+    },
+    "GAT": {
+      "auc": 0.795,
+      "ap": 0.7271,
+      "f1": 0.8,
+      "direction_accuracy": 0.8421,
+      "max_sym_diff": 0.7996,
+      "best_threshold": 0.4,
+      "asymmetry_verified": true
+    },
+    "GATv2": {
+      "auc": 0.8109,
+      "ap": 0.8355,
+      "f1": 0.747,
+      "direction_accuracy": 0.8158,
+      "max_sym_diff": 0.9341,
+      "best_threshold": 0.3,
+      "asymmetry_verified": true
+    },
+    "GraphSAGE": {
+      "auc": 0.6967,
+      "ap": 0.7571,
+      "f1": 0.44,
+      "direction_accuracy": 0.6842,
+      "max_sym_diff": 0.9956,
+      "best_threshold": 0.55,
+      "asymmetry_verified": true
+    }
+  }
+}

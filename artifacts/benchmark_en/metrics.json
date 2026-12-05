@@ -1,0 +1,49 @@
+{
+  "dataset_id": "benchmark_en",
+  "display_name": "Yale LectureBank (Benchmark Quốc tế - Tiếng Anh)",
+  "seed": 42,
+  "split": {
+    "train": 630,
+    "val": 135,
+    "test": 136
+  },
+  "embedding_model": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+  "models": {
+    "GCN": {
+      "auc": 0.9444,
+      "ap": 0.9406,
+      "f1": 0.8605,
+      "direction_accuracy": 0.9338,
+      "max_sym_diff": 0.9966,
+      "best_threshold": 0.3,
+      "asymmetry_verified": true
+    },
+    "GAT": {
+      "auc": 0.946,
+      "ap": 0.9447,
+      "f1": 0.8494,
+      "direction_accuracy": 0.9265,
+      "max_sym_diff": 0.9994,
+      "best_threshold": 0.3,
+      "asymmetry_verified": true
+    },
+    "GATv2": {
+      "auc": 0.9493,
+      "ap": 0.9507,
+      "f1": 0.8812,
+      "direction_accuracy": 0.9191,
+      "max_sym_diff": 0.9996,
+      "best_threshold": 0.3,
+      "asymmetry_verified": true
+    },
+    "GraphSAGE": {
+      "auc": 0.9576,
+      "ap": 0.9623,
+      "f1": 0.8661,
+      "direction_accuracy": 0.9338,
+      "max_sym_diff": 0.9999,
+      "best_threshold": 0.3,
+      "asymmetry_verified": true
+    }
+  }
+}
